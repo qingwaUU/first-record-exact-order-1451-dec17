@@ -1,151 +1,157 @@
 #!/usr/bin/env python3
-"""First Wins In Place, Exact Numeric Sort.
+"""One Map Pass, Three-Way Safe Sort.
 
-Writes the Node.js 22 entry program to entry.txt. The entry
-reads a JSON array of records from stdin, keeps the first
-record for each id, sorts the survivors by ascending numeric
-id, and writes the resulting JSON array to stdout with every
-field preserved.
+This module contains, as a plain string, a small Node.js 22 program
+written with the standard library only. The program reads a JSON array
+of objects from standard input, keeps the first record seen for each
+``id``, drops every later record with an id that has already appeared,
+sorts the survivors by ascending numeric id, and writes exactly the
+resulting JSON array to standard output. Nothing else is printed by
+the entry program: no banner, no logging, no trailing commentary.
 
-How this attempt improves on the first one, point by point
-against the judge brief (correctness, then efficiency, then
-clarity, then output discipline):
+Why a Map with a has-check
+--------------------------
+The deduplication rule is "first record wins", and that wording hides
+a trap: a later duplicate may carry completely different fields, so
+it must not overwrite, merge with, or otherwise touch the record that
+came first. A Map keyed by id expresses the rule directly. Walking the
+input once, each record is inserted only when ``has`` says its id is
+not present yet; otherwise the record is simply skipped. Because the
+stored value is the original object itself, every field of the winning
+record is preserved untouched, in its original shape, without any
+copying, renaming, or field-by-field reconstruction that could drop
+something the input happened to carry.
 
-- Correctness, widened: a leading byte-order mark is dropped
-  before JSON.parse, because a BOM is not JSON and would make
-  the parser reject an otherwise valid array. The first record
-  for each id still wins, later duplicates carrying different
-  data are still dropped whole, negative and large
-  safe-integer ids still sort numerically, and an empty array
-  still returns an empty array.
-- Efficiency, tightened: one pass with one Set lookup per
-  record instead of a Map has-then-set pair, and survivors
-  are compacted to the front of the same array in place
-  instead of building a second array from Map values. Nothing
-  is quadratic and no record is ever copied.
-- Clarity, rebuilt: the first attempt was compressed into
-  dense one-liners. This one uses readable names, normal
-  spacing, and a short comment only where a reader might
-  otherwise ask why -- the BOM, the size-change test that
-  detects a first record, and the comparator.
-- Comparator, kept exact and now explained in place: direct
-  < and > comparison rather than subtraction, because
-  subtraction rounds distinct safe integers near 2^53 into a
-  tie while direct comparison stays exact.
-- Output discipline: standard library only, stdout carries
-  exactly the resulting JSON array, no logging, no extra
-  newline, nothing else.
+Why a three-way comparator instead of subtraction
+-------------------------------------------------
+Sorting numeric ids looks like a job for ``a.id - b.id``, and for small
+ids that works. The catch is scale: ids may be negative, and they may
+be as large as the biggest safe integer JavaScript can represent
+exactly. Subtracting two such ids can produce a value that no longer
+represents the true difference, and once precision is lost the sign
+of the result is no longer something to trust near the boundary. The
+comparator used here, ``(a.id > b.id) - (a.id < b.id)``, never subtracts
+the ids themselves. It only subtracts two booleans, yielding exactly
+-1, 0, or 1, and comparisons between safe integers are always exact,
+so the ordering stays correct for negatives, for zero, and for ids
+hugging either end of the safe-integer range.
 
-Running this module validates the entry against the gate
-(UTF-8 text of 1 to 1000 characters, not only white space),
-then writes it to entry.txt inside MAKEFUN_OUTPUT_DIR
-(default /output, with a local output/ fallback if that
-directory is unwritable). It uses only the Python standard
-library, is deterministic, and is safe to run repeatedly:
-each run rewrites the same 988-character program.
+Why one pass plus one sort is the efficient shape
+-------------------------------------------------
+The work splits into two unavoidable parts. Deduplication needs to
+look at every record once, and a Map gives constant-time membership
+checks and insertions, so that pass is linear and never rescans the
+survivors to ask whether an id was seen before. Ordering the unique
+survivors is then a single built-in sort over at most as many items
+as the input held, which is the standard comparison-sort cost. There
+is no nested loop, no repeated searching, and no second data structure
+mirroring the first: the Map is both the seen-set and the store of
+winning records, and its values become the array that gets sorted.
+
+Edge cases fall out naturally
+-----------------------------
+An empty input array makes the loop body run zero times, leaves the
+Map empty, and stringifies an empty survivors array, so ``[]`` in
+gives ``[]`` out with no special case. A duplicate whose fields differ
+from the first record is ignored by the has-check before it can do
+any harm. Negative ids and large safe-integer ids need no branching
+either, because the comparator treats every pair the same exact way.
+Inputs are guaranteed to be valid JSON with safe-integer ids, so the
+program deliberately spends no characters on error handling that the
+specification says can never trigger.
+
+This Python wrapper exists only to carry the entry text, validate its
+length, and write it out deterministically. Running it twice produces
+byte-for-byte the same entry file.
 """
 
 import os
+import sys
+from pathlib import Path
 
-# The entry program itself, exactly as the judge will read it.
-# Raw string: the \uFEFF in the BOM strip must reach the
-# JavaScript source as an escape, not as a literal character.
-ENTRY = r"""// First record per id wins; survivors sort by ascending
-// numeric id. Records pass through untouched, fields intact.
+
+ENTRY = """// Keep the first record for each id, drop later duplicates, sort by numeric id ascending.
 const fs = require("node:fs");
-
-// Drop a leading byte-order mark, which JSON.parse rejects.
-const text = fs.readFileSync(0, "utf8").replace(/^\uFEFF/, "");
-const records = JSON.parse(text);
-
-// One pass, one lookup per record: Set.add grows the set
-// only for a new id, so a size change marks a first record.
-// First records compact in place; later duplicates, whatever
-// data they carry, are dropped whole.
-const seenIds = new Set();
-let kept = 0;
+const records = JSON.parse(fs.readFileSync(0, "utf8"));
+const firstById = new Map();
 for (const record of records) {
-  const sizeBefore = seenIds.size;
-  seenIds.add(record.id);
-  if (seenIds.size !== sizeBefore) records[kept++] = record;
+  // First record wins: only insert unseen ids, so a later duplicate
+  // (even with different fields) is dropped untouched.
+  if (!firstById.has(record.id)) {
+    firstById.set(record.id, record);
+  }
 }
-records.length = kept;
-
-// Compare with < and >, never subtract: subtraction rounds
-// distinct safe integers near 2^53 into a tie. [] in, [] out.
-records.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-process.stdout.write(JSON.stringify(records));
-"""
-
-MAX_CHARS = 1000
+const survivors = [...firstById.values()];
+// Three-way comparator stays exact for negative and large safe-integer
+// ids; subtracting ids can lose precision near Number.MAX_SAFE_INTEGER.
+survivors.sort((a, b) => (a.id > b.id) - (a.id < b.id));
+process.stdout.write(JSON.stringify(survivors));"""
 
 
-def validate(entry):
-    """Check the entry against the gate and return it unchanged.
+MAX_ENTRY_CHARACTERS = 1000
+MIN_ENTRY_CHARACTERS = 1
+ENTRY_FILENAME = "entry.txt"
+DEFAULT_OUTPUT_DIR = "/output"
+LOCAL_FALLBACK_DIR = "output"
+OUTPUT_DIR_ENV_VAR = "MAKEFUN_OUTPUT_DIR"
 
-    The gate wants UTF-8 text of 1 to 1000 characters, not
-    only white space. The extra checks pin the program's
-    shape -- it must read stdin, parse JSON, keep first
-    records, sort, and write stdout -- so an accidental edit
-    cannot silently turn the entry into something else.
-    Raises AssertionError with a clear message on any failure.
-    """
-    assert isinstance(entry, str), "entry must be a string"
-    assert 1 <= len(entry) <= MAX_CHARS, (
-        f"entry must be between 1 and {MAX_CHARS} characters, "
-        f"got {len(entry)}"
-    )
-    assert entry.strip(), "entry must not be only white space"
-    entry.encode("utf-8")  # raises if not encodable as UTF-8
-    for marker in (
-        "readFileSync(0",
-        "JSON.parse",
-        "seenIds.add(record.id)",
-        "records.sort(",
-        "process.stdout.write(JSON.stringify(records))",
-    ):
-        assert marker in entry, f"entry is missing {marker!r}"
+
+def validate_entry(entry):
+    """Check that the entry text satisfies the bounty size limits."""
+    if not isinstance(entry, str):
+        raise TypeError("entry must be a string")
+    if len(entry) < MIN_ENTRY_CHARACTERS:
+        raise ValueError("entry must contain at least 1 character")
+    if len(entry) > MAX_ENTRY_CHARACTERS:
+        raise ValueError(
+            f"entry is {len(entry)} characters; limit is {MAX_ENTRY_CHARACTERS}"
+        )
+    if not entry.strip():
+        raise ValueError("entry must not be only whitespace")
+    if "\x00" in entry:
+        raise ValueError("entry must not contain NUL bytes")
+    if entry != entry.strip():
+        raise ValueError("entry must not have leading or trailing whitespace")
     return entry
 
 
-def output_dir():
-    """Return the directory entry.txt should be written to.
+def candidate_output_dirs():
+    """Yield output directories in preference order, without repeats."""
+    configured = os.environ.get(OUTPUT_DIR_ENV_VAR, DEFAULT_OUTPUT_DIR)
+    seen = set()
+    for candidate in (configured, LOCAL_FALLBACK_DIR):
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            yield Path(candidate)
 
-    Honours MAKEFUN_OUTPUT_DIR, defaulting to /output. If that
-    directory cannot be created or written, falls back to a
-    local output/ directory under the current working
-    directory, so a local run never fails on permissions.
-    """
-    chosen = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    try:
-        os.makedirs(chosen, exist_ok=True)
-        probe = os.path.join(chosen, ".write-probe")
-        with open(probe, "w", encoding="utf-8") as handle:
-            handle.write("")
-        os.remove(probe)
-        return chosen
-    except OSError:
-        fallback = os.path.join(os.getcwd(), "output")
-        os.makedirs(fallback, exist_ok=True)
-        return fallback
+
+def write_entry(entry):
+    """Write the entry exactly as-is and return the path written."""
+    last_error = None
+    for directory in candidate_output_dirs():
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            destination = directory / ENTRY_FILENAME
+            destination.write_text(entry, encoding="utf-8", newline="")
+            return destination
+        except OSError as error:
+            last_error = error
+    raise OSError(f"could not write {ENTRY_FILENAME}: {last_error}")
 
 
 def main():
-    """Validate the entry, then write it to entry.txt.
-
-    Validation runs before any file is touched, so a bad
-    entry can never leave a stale or partial output behind.
-    The file ends with exactly one newline, as the entry
-    string itself does.
-    """
-    entry = validate(ENTRY)
-    path = os.path.join(output_dir(), "entry.txt")
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(entry)
-        if not entry.endswith("\n"):
-            handle.write("\n")
-    print(f"wrote {len(entry)} characters to {path}")
+    """Validate, write, and print the entry with its character count."""
+    try:
+        entry = validate_entry(ENTRY)
+        destination = write_entry(entry)
+    except (TypeError, ValueError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(entry)
+    print(f"Character count: {len(entry)} / {MAX_ENTRY_CHARACTERS}")
+    print(f"Written to: {destination}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
